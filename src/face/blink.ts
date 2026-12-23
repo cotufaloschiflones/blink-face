@@ -28,6 +28,7 @@ export class BlinkDetector {
   closed = false;
   private baseline: number | null = null;
   private lastOpenAt = 0;
+  private movedAt = 0;
   private closedAt = 0;
   private lastTime = 0;
 
@@ -51,13 +52,17 @@ export class BlinkDetector {
       Math.max(this.baseline + BLINK.closeRise, BLINK.closeMin),
       BLINK.closeMax,
     );
+    // `movedAt` ends up being the first look at the lids on the move.
     if (score < this.baseline + BLINK.onsetRise) this.lastOpenAt = now;
+    else if (this.movedAt <= this.lastOpenAt) this.movedAt = now;
 
     let blink: Blink | null = null;
     if (!this.closed && score >= closeAt) {
       this.closed = true;
       this.closedAt = now;
-      blink = { onset: Math.max(this.lastOpenAt, now - BLINK.maxLookbackMs) };
+      // They started somewhere between two looks, which are far apart on slow phones.
+      const onset = (this.lastOpenAt + this.movedAt) / 2;
+      blink = { onset: Math.max(onset, now - BLINK.maxLookbackMs) };
     } else if (this.closed && score < this.baseline + BLINK.openRise) {
       this.closed = false;
     }

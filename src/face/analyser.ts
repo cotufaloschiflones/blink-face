@@ -12,6 +12,9 @@ export interface WasmFiles {
 }
 
 export interface Analysis {
+  /** When the frame was taken (ms) and how it is shown on the stage. */
+  at: number;
+  view: View;
   /** Null when no face is visible. */
   face: Face | null;
   skin: Skin | null;
@@ -44,8 +47,7 @@ export class Analyser {
     return new Analyser(landmarker, new SkinBuilder(createCanvas()));
   }
 
-  /** `picture` was taken at `at` (ms) and is shown on the stage as `view` says. */
-  analyse(picture: HTMLCanvasElement | ImageBitmap, view: View, at: number): Analysis {
+  analyse(picture: HTMLCanvasElement | OffscreenCanvas | ImageBitmap, view: View, at: number): Analysis {
     // MediaPipe rejects timestamps that do not increase.
     this.lastTimestamp = Math.max(at, this.lastTimestamp + 1);
     const result = this.landmarker.detectForVideo(picture, this.lastTimestamp);
@@ -54,6 +56,8 @@ export class Analyser {
     const score = (name: string) => shapes.find((c) => c.categoryName === name)?.score ?? 0;
     const face = landmarks ? locateFace(toStage(view, landmarks)) : null;
     return {
+      at,
+      view,
       face,
       skin: face && this.skin.build(picture, view, face),
       blinkLeft: score('eyeBlinkLeft'),

@@ -60,8 +60,6 @@ let renderer: Renderer | null = null;
 
 let screen: Screen = 'menu';
 let view: View | null = null;
-/** The camera frame being analysed. What is on screen is always the one before. */
-let submitted: { view: View; at: number } | null = null;
 let face: Face | null = null;
 let faceSeenAt = 0;
 let framedSince: number | null = null;
@@ -296,12 +294,12 @@ function tick(refresh: number) {
     return;
   }
 
+  // What is on screen is always the last analysed frame; the next one waits its turn.
+  readFace(now);
   if (tracker.ready) {
     renderer.load(tracker.video);
-    submitted = { view: currentView(), at: now };
-    tracker.submit(submitted.view, now);
+    tracker.submit(currentView());
   }
-  readFace(now);
   if (!view) return;
 
   if (screen === 'framing') updateFraming(now);
@@ -323,16 +321,16 @@ function currentView(): View {
   return coverView(clientWidth, clientHeight, videoWidth, videoHeight);
 }
 
-/** Show the submitted camera frame together with the face found in it. */
+/** Show the camera frame that was submitted, together with the face found in it. */
 function readFace(now: number) {
   const analysis = tracker.take();
-  if (!analysis || !submitted) return;
-  view = submitted.view;
+  if (!analysis) return;
+  view = analysis.view;
   face = analysis.face;
   renderer!.show(face, analysis.skin);
   if (!face) return;
   faceSeenAt = now;
-  const blink = blinks.update(submitted.at, analysis.blinkLeft, analysis.blinkRight);
+  const blink = blinks.update(analysis.at, analysis.blinkLeft, analysis.blinkRight);
   if (blink) act(blink.onset - CAMERA_DELAY_MS);
 }
 

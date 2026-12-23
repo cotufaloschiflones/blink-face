@@ -10,6 +10,7 @@ function contentSecurityPolicy(dev: boolean): Plugin {
   const policy = [
     "default-src 'self'",
     "script-src 'self' 'wasm-unsafe-eval'",
+    "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
@@ -33,4 +34,5 @@ export default defineConfig(({ command, mode }) => ({
   // Phones only expose the camera over HTTPS, hence the self-signed certificate.
   plugins: [contentSecurityPolicy(command === 'serve'), mode === 'phone' && basicSsl()],
   build: { target: 'es2022', assetsInlineLimit: 0 },
+  worker: { format: 'es' },
 }));
