@@ -1,0 +1,24 @@
+{
+  "name": "blink-face",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --open",
+    "dev:phone": "vite --host --mode phone",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource/dela-gothic-one": "5.3.1",
+    "@fontsource/zen-maru-gothic": "5.3.2",
+    "@mediapipe/tasks-vision": "0.10.35"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-basic-ssl": "2.3.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}
