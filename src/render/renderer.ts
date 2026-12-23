@@ -18,24 +18,25 @@ void main() {
   gl_Position = vec4((vPos - uArea.xy) / uArea.zw * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+const OUTLINE_POINTS = 36;
 const MASK_FRAGMENT = `#version 300 es
 precision highp float;
-const int MAX_POINTS = 36;
+const int POINTS = ${OUTLINE_POINTS};
 in vec2 vPos;
-uniform vec2 uShape[MAX_POINTS];
-uniform int uShapeCount;
-uniform vec2 uOval[MAX_POINTS];
+uniform vec2 uShape[POINTS];
+uniform vec2 uOval[POINTS];
 uniform bool uInside;  // keep it within the face
 uniform vec2 uEdge;    // solid margin, soft edge, in pixels
 uniform float uUnit;
 uniform vec4 uChannel;
 out vec4 color;
 
-// Signed distance to a polygon (Inigo Quilez).
-float polygon(vec2 p, vec2 v[MAX_POINTS], int n) {
+// Signed distance to a polygon (Inigo Quilez). The number of points has to be a
+// constant: Adreno 618 phones skip the whole loop when it comes in a uniform.
+float polygon(vec2 p, vec2 v[POINTS]) {
   float d = dot(p - v[0], p - v[0]);
   float s = 1.0;
-  for (int i = 0, j = n - 1; i < n; j = i, i++) {
+  for (int i = 0, j = POINTS - 1; i < POINTS; j = i, i++) {
     vec2 e = v[j] - v[i];
     vec2 w = p - v[i];
     vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-4), 0.0, 1.0);
@@ -47,9 +48,9 @@ float polygon(vec2 p, vec2 v[MAX_POINTS], int n) {
 }
 
 void main() {
-  float mask = 1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, polygon(vPos, uShape, uShapeCount));
+  float mask = 1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, polygon(vPos, uShape));
   // Never paint skin over the hair or the background next to the temples.
-  if (uInside) mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, polygon(vPos, uOval, MAX_POINTS));
+  if (uInside) mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, polygon(vPos, uOval));
   color = uChannel * mask;
 }`;
 
@@ -239,7 +240,6 @@ export class Renderer {
     const rect = patchOf(face, outline, edge);
     gl.uniform4fv(program.at('uRect'), rect);
     gl.uniform2fv(program.at('uShape'), flatten(face.points, outline));
-    gl.uniform1i(program.at('uShapeCount'), outline.length);
     gl.uniform2f(program.at('uEdge'), edge.expand * unit, edge.feather * unit);
     gl.uniform4fv(program.at('uChannel'), channel);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -338,12 +338,14 @@ function pieceMatrix(face: Face, piece: DrawnPiece): Float32Array<ArrayBuffer> {
   ]);
 }
 
+/** Shorter outlines repeat their last point, which adds nothing to the shape. */
 function flatten(points: Vec[], indices: readonly number[]): Float32Array {
-  const out = new Float32Array(indices.length * 2);
-  indices.forEach((index, i) => {
-    out[i * 2] = points[index].x;
-    out[i * 2 + 1] = points[index].y;
-  });
+  const out = new Float32Array(OUTLINE_POINTS * 2);
+  for (let i = 0; i < OUTLINE_POINTS; i++) {
+    const { x, y } = points[indices[Math.min(i, indices.length - 1)]];
+    out[i * 2] = x;
+    out[i * 2 + 1] = y;
+  }
   return out;
 }
 
