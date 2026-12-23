@@ -42,10 +42,16 @@ Every push to `main` runs the tests and publishes the game to GitHub Pages
 Tuning lives in constants: `BLINK` in `src/face/blink.ts` for detection sensitivity, `SHAPES` in
 `src/face/pieces.ts` for the size of each cut-out, and `src/game/levels.ts` for difficulty.
 
+To stay smooth on phones, each camera frame is analysed once, in a worker (`src/face/worker.ts`), while
+the pieces keep falling at the screen's own pace. The picture on screen is always the last analysed
+frame, so patches never slip against the face. Browsers without WebGL in workers do the same work in
+the main thread.
+
 ## Privacy
 
 Camera frames are processed on the device. The only external request is the face model, downloaded
-from Google's servers, and the page's content security policy blocks anything else. MediaPipe is
+from Google's servers, and the page's content security policy blocks anything else, also inside the
+worker of the published build. MediaPipe is
 pinned to 0.10.35 because later releases (seen in 1.5.0) include usage logging.
 
 ## Tests
