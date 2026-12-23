@@ -1,11 +1,12 @@
-import { FaceLandmarker, type FaceLandmarkerResult } from '@mediapipe/tasks-vision';
 import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_internal.js?url';
 import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_internal.wasm?url';
+import { isHandheld } from '../device';
+import { Analyser, type Analysis } from './analyser';
+import type { View } from './view';
 
-const MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
-/** Long side of the frames we analyse and draw. */
-const MAX_FRAME = 1280;
+/** Long side of the picture that is analysed. The model shrinks faces to 256 px anyway. */
+const ANALYSED_SIDE = 640;
+const FRAME_RATE = isHandheld ? 30 : 60;
 
 export type CameraProblem = 'insecure' | 'denied' | 'missing' | 'busy' | 'model';
 export class TrackerError extends Error {
@@ -17,26 +18,22 @@ export class TrackerError extends Error {
   }
 }
 
-export interface Detection {
-  /** Unmirrored, normalised to the frame. Null when no face is visible. */
-  landmarks: { x: number; y: number; z: number }[] | null;
-  blinkLeft: number;
-  blinkRight: number;
-}
-
 /**
- * Owns the camera and the face model. Each camera frame is copied once to
- * `frame`, and both the detection and the drawing use that copy, so patches
- * never slip against the picture when the head moves.
+ * Owns the camera and the face analysis. Hand over a frame with `submit` when
+ * there is a new one and collect what was found in it with `take`.
  */
 export class Tracker {
-  readonly frame = document.createElement('canvas');
-  private readonly ctx = this.frame.getContext('2d', { alpha: false })!;
-  private readonly video = document.createElement('video');
-  private landmarker: FaceLandmarker | null = null;
+  readonly video = document.createElement('video');
+  private readonly picture = document.createElement('canvas');
+  private readonly ctx = this.picture.getContext('2d', { alpha: false })!;
+  private analyser: Analyser | null = null;
   private stream: MediaStream | null = null;
+  private analysis: Analysis | null = null;
+  private frameCallback = 0;
+  /** Whether the browser announces camera frames, which not all of them do. */
+  private announced = false;
+  private newFrame = false;
   private lastVideoTime = -1;
-  private lastTimestamp = 0;
 
   constructor() {
     this.video.playsInline = true;
@@ -44,7 +41,7 @@ export class Tracker {
   }
 
   get running() {
-    return this.stream !== null && this.landmarker !== null;
+    return this.stream !== null && this.analyser !== null;
   }
 
   async start() {
@@ -55,6 +52,8 @@ export class Tracker {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.video.srcObject = null;
+    this.video.cancelVideoFrameCallback?.(this.frameCallback);
+    this.analysis = null;
   }
 
   private async openCamera() {
@@ -67,7 +66,7 @@ export class Tracker {
           facingMode: 'user',
           width: { ideal: 1280 },
           height: { ideal: 720 },
-          frameRate: { ideal: 60, min: 24 },
+          frameRate: { ideal: FRAME_RATE, min: 24 },
         },
       });
     } catch (e) {
@@ -90,57 +89,57 @@ export class Tracker {
       throw new TrackerError('busy', e);
     }
     this.lastVideoTime = -1;
+    this.announced = false;
+    this.listen();
+  }
+
+  private listen() {
+    this.video.cancelVideoFrameCallback?.(this.frameCallback);
+    this.frameCallback = this.video.requestVideoFrameCallback?.(() => {
+      this.announced = this.newFrame = true;
+      this.listen();
+    });
   }
 
   private async loadModel() {
-    if (this.landmarker) return;
-    const create = (delegate: 'GPU' | 'CPU') =>
-      FaceLandmarker.createFromOptions(
-        { wasmLoaderPath, wasmBinaryPath },
-        {
-          baseOptions: { modelAssetPath: MODEL_URL, delegate },
-          runningMode: 'VIDEO',
-          numFaces: 1,
-          outputFaceBlendshapes: true,
-        },
-      );
+    if (this.analyser) return;
     try {
-      this.landmarker = await create('GPU').catch(() => create('CPU'));
+      this.analyser = await Analyser.create({ wasmLoaderPath, wasmBinaryPath }, () =>
+        document.createElement('canvas'),
+      );
     } catch (e) {
       throw new TrackerError('model', e);
     }
   }
 
-  /** Analyse the next camera frame. Null when there is no new frame yet. */
-  poll(now: number): Detection | null {
+  /** Whether there is a camera frame that has not been submitted yet. */
+  get ready(): boolean {
     const { video } = this;
-    if (!this.running || video.readyState < 2 || video.currentTime === this.lastVideoTime) {
-      return null;
-    }
-    this.lastVideoTime = video.currentTime;
+    if (!this.running || video.readyState < 2) return false;
+    // The clock of a live video also moves between frames, so it is only the plan B.
+    return this.announced ? this.newFrame : video.currentTime !== this.lastVideoTime;
+  }
 
-    const scale = Math.min(1, MAX_FRAME / Math.max(video.videoWidth, video.videoHeight));
+  /** Analyse the current camera frame, taken at `at` (ms) and shown as `view` says. */
+  submit(view: View, at: number) {
+    const { video, picture } = this;
+    this.newFrame = false;
+    this.lastVideoTime = video.currentTime;
+    const scale = Math.min(1, ANALYSED_SIDE / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.round(video.videoWidth * scale);
     const h = Math.round(video.videoHeight * scale);
-    if (this.frame.width !== w || this.frame.height !== h) {
-      this.frame.width = w;
-      this.frame.height = h;
+    if (picture.width !== w || picture.height !== h) {
+      picture.width = w;
+      picture.height = h;
     }
     this.ctx.drawImage(video, 0, 0, w, h);
-
-    // MediaPipe rejects timestamps that do not increase.
-    this.lastTimestamp = Math.max(now, this.lastTimestamp + 1);
-    return read(this.landmarker!.detectForVideo(this.frame, this.lastTimestamp));
+    this.analysis = this.analyser!.analyse(picture, view, at);
   }
-}
 
-function read(result: FaceLandmarkerResult): Detection {
-  const landmarks = result.faceLandmarks[0] ?? null;
-  const shapes = result.faceBlendshapes[0]?.categories ?? [];
-  const score = (name: string) => shapes.find((c) => c.categoryName === name)?.score ?? 0;
-  return {
-    landmarks,
-    blinkLeft: score('eyeBlinkLeft'),
-    blinkRight: score('eyeBlinkRight'),
-  };
+  /** What was found in the last submitted frame, once. */
+  take(): Analysis | null {
+    const { analysis } = this;
+    this.analysis = null;
+    return analysis;
+  }
 }

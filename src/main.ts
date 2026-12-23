@@ -3,14 +3,16 @@ import '@fontsource/zen-maru-gothic/latin-500.css';
 import '@fontsource/zen-maru-gothic/latin-700.css';
 import './style.css';
 import { BlinkDetector } from './face/blink';
-import { centroid, computeFrame, type Vec } from './face/frame';
-import { PIECES, SHAPES, type PieceId } from './face/pieces';
-import { Tracker, TrackerError, type CameraProblem, type Detection } from './face/tracker';
-import { coverView, toStage, type View } from './face/view';
+import { isHandheld } from './device';
+import type { Face } from './face/face';
+import type { Vec } from './face/frame';
+import type { PieceId } from './face/pieces';
+import { Tracker, TrackerError, type CameraProblem } from './face/tracker';
+import { coverView, type View } from './face/view';
 import { FREE_PLAY, getLevel, type Level } from './game/levels';
 import { positionOf, Round, type RoundEvent, type Surroundings } from './game/round';
 import { MAX_LIVES, Session, type Grade } from './game/scoring';
-import { Renderer, type DrawnPiece, type Face } from './render/renderer';
+import { Renderer, type DrawnPiece } from './render/renderer';
 import { animateHero } from './ui/hero';
 import { formatNumber, t, text, translatePage, verdict } from './ui/i18n';
 import { Overlay } from './ui/overlay';
@@ -23,6 +25,10 @@ type Screen = 'menu' | 'loading' | 'error' | 'framing' | 'play' | 'result';
 const CAMERA_DELAY_MS = 50;
 const WIPE_SECONDS = 0.7;
 const BANNER_SECONDS = 2.4;
+/** Longest step the game takes at once. */
+const MAX_STEP_SECONDS = 0.1;
+/** Skips every other refresh of a 120 Hz phone, which costs battery and heat for little gain. */
+const MIN_REFRESH_MS = isHandheld ? 10 : 0;
 const FACE_LOST_MS = 350;
 /** Seconds before the result at which the photo is taken, once the eyes are fully open. */
 const PHOTO_AT = 0.6;
@@ -54,6 +60,8 @@ let renderer: Renderer | null = null;
 
 let screen: Screen = 'menu';
 let view: View | null = null;
+/** The camera frame being analysed. What is on screen is always the one before. */
+let submitted: { view: View; at: number } | null = null;
 let face: Face | null = null;
 let faceSeenAt = 0;
 let framedSince: number | null = null;
@@ -275,18 +283,25 @@ function pause() {
 /* ---------- Frame loop ---------- */
 
 let last = performance.now();
-function tick() {
+let lastRefresh = 0;
+function tick(refresh: number) {
   requestAnimationFrame(tick);
+  if (refresh - lastRefresh < MIN_REFRESH_MS) return;
+  lastRefresh = refresh;
   const now = performance.now();
   // After a hiccup, slow the game down instead of letting pieces jump.
-  const dt = Math.min((now - last) / 1000, 0.05);
+  const dt = Math.min((now - last) / 1000, MAX_STEP_SECONDS);
   last = now;
   if (!renderer || !tracker.running || !(screen === 'framing' || screen === 'play' || screen === 'result')) {
     return;
   }
 
-  const detection = tracker.poll(now);
-  if (detection) readFace(detection, now);
+  if (tracker.ready) {
+    renderer.load(tracker.video);
+    submitted = { view: currentView(), at: now };
+    tracker.submit(submitted.view, now);
+  }
+  readFace(now);
   if (!view) return;
 
   if (screen === 'framing') updateFraming(now);
@@ -302,23 +317,23 @@ function tick() {
   overlay.draw(view, dt, face, guide, screen === 'framing');
 }
 
-function readFace(detection: Detection, now: number) {
+function currentView(): View {
   const { clientWidth, clientHeight } = ui.stage;
-  view = coverView(clientWidth, clientHeight, tracker.frame.width, tracker.frame.height);
-  if (detection.landmarks) {
-    const points = toStage(view, detection.landmarks);
-    const homes = Object.fromEntries(
-      PIECES.map((id) => [id, centroid(points, SHAPES[id].anchor)]),
-    ) as Record<PieceId, Vec>;
-    face = { points, frame: computeFrame(points), homes };
-    faceSeenAt = now;
-    const blink = blinks.update(now, detection.blinkLeft, detection.blinkRight);
-    renderer!.setFrame(tracker.frame, view, face);
-    if (blink) act(blink.onset - CAMERA_DELAY_MS);
-  } else {
-    face = null;
-    renderer!.setFrame(tracker.frame, view, null);
-  }
+  const { videoWidth, videoHeight } = tracker.video;
+  return coverView(clientWidth, clientHeight, videoWidth, videoHeight);
+}
+
+/** Show the submitted camera frame together with the face found in it. */
+function readFace(now: number) {
+  const analysis = tracker.take();
+  if (!analysis || !submitted) return;
+  view = submitted.view;
+  face = analysis.face;
+  renderer!.show(face, analysis.skin);
+  if (!face) return;
+  faceSeenAt = now;
+  const blink = blinks.update(submitted.at, analysis.blinkLeft, analysis.blinkRight);
+  if (blink) act(blink.onset - CAMERA_DELAY_MS);
 }
 
 function updateFraming(now: number) {
@@ -521,4 +536,4 @@ document.addEventListener('visibilitychange', () => {
 });
 
 show('menu');
-tick();
+requestAnimationFrame(tick);

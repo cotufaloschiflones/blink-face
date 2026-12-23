@@ -1,7 +1,8 @@
 import { FACE_OVAL, SHAPES, type PieceId } from '../face/pieces';
 import type { Vec } from '../face/frame';
-import type { View } from '../face/view';
-import { trace, type Face } from '../render/renderer';
+import type { Face } from '../face/face';
+import { pixelRatio, type View } from '../face/view';
+import { trace } from '../render/skin';
 
 interface Scrap {
   x: number;
@@ -52,7 +53,7 @@ export class Overlay {
     this.dirty = !!active;
 
     const { ctx, canvas } = this;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = pixelRatio();
     const w = Math.round(view.stageW * dpr);
     const h = Math.round(view.stageH * dpr);
     if (canvas.width !== w || canvas.height !== h) {
