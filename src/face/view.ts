@@ -10,12 +10,6 @@ export interface View {
   h: number;
 }
 
-/**
- * Canvas pixels per CSS pixel. A 720p camera filling a phone has about this much
- * detail, so drawing any finer only costs time.
- */
-export const pixelRatio = () => Math.min(window.devicePixelRatio || 1, 1.5);
-
 export function coverView(stageW: number, stageH: number, frameW: number, frameH: number): View {
   const scale = Math.max(stageW / frameW, stageH / frameH);
   const w = frameW * scale;

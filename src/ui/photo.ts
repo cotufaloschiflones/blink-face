@@ -1,4 +1,3 @@
-import { isHandheld } from '../device';
 import type { FaceFrame } from '../face/frame';
 import type { View } from '../face/view';
 
@@ -54,7 +53,7 @@ const toFile = async (canvas: HTMLCanvasElement) => {
 
 /** Phones get the share sheet, which can also save; computers get a download. */
 export const canShare =
-  isHandheld &&
+  matchMedia('(pointer: coarse)').matches &&
   !!navigator.canShare?.({ files: [new File([''], 'a.jpg', { type: 'image/jpeg' })] });
 
 export async function exportPhoto(canvas: HTMLCanvasElement) {

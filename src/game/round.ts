@@ -60,8 +60,7 @@ const APPROACH = 1.7;
 /** Time to enjoy the result after the eyes open again. */
 const SETTLE = 0.65;
 const FIRST_DELAY = 0.4;
-/** Has to outlast a blink, plus the time a slow phone takes to notice it. */
-const HISTORY_MS = 700;
+const HISTORY_MS = 400;
 
 export class Round {
   readonly placed: PlacedPiece[] = [];

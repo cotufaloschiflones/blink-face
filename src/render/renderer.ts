@@ -1,35 +1,49 @@
-import type { Face } from '../face/face';
 import { FACE_OVAL, PIECES, SHAPES, type PieceId } from '../face/pieces';
-import { toPixels, type Vec } from '../face/frame';
-import { pixelRatio, type View } from '../face/view';
-import { SKIN_SIZE, type Skin } from './skin';
+import { toPixels, type FaceFrame, type Point3, type Vec } from '../face/frame';
+import type { View } from '../face/view';
+import { Inpainter } from './inpaint';
 
-/**
- * Measuring the distance to the outlines is by far the dearest part, so it is
- * done once per camera frame on a small texture instead of on every screen pixel.
- */
-const MASK_VERTEX = `#version 300 es
+const VERTEX = `#version 300 es
 in vec2 aCorner;
-uniform vec4 uRect;    // quad in stage pixels: x, y, w, h
-uniform vec4 uArea;    // area covered by the masks: x, y, w, h
-out vec2 vPos;
+uniform vec4 uRect;    // quad in source stage pixels: x, y, w, h
+uniform mat3 uMove;    // source to destination stage pixels
+uniform vec2 uStage;
+out vec2 vSrc;
+out vec2 vDst;
 void main() {
-  vPos = uRect.xy + aCorner * uRect.zw;
-  gl_Position = vec4((vPos - uArea.xy) / uArea.zw * 2.0 - 1.0, 0.0, 1.0);
+  vSrc = uRect.xy + aCorner * uRect.zw;
+  vDst = (uMove * vec3(vSrc, 1.0)).xy;
+  gl_Position = vec4(vDst.x / uStage.x * 2.0 - 1.0, 1.0 - vDst.y / uStage.y * 2.0, 0.0, 1.0);
 }`;
 
-const MASK_FRAGMENT = `#version 300 es
+const FRAGMENT = `#version 300 es
 precision highp float;
 const int MAX_POINTS = 36;
-in vec2 vPos;
+in vec2 vSrc;
+in vec2 vDst;
+uniform int uMode;     // 0 camera, 1 wipe to skin, 2 cut-out
+uniform sampler2D uCamera;
+uniform sampler2D uSkin;
+uniform vec4 uView;    // camera picture on the stage: x, y, w, h
+uniform vec4 uRoi;     // area covered by the skin texture: x, y, w, h
 uniform vec2 uShape[MAX_POINTS];
 uniform int uShapeCount;
 uniform vec2 uOval[MAX_POINTS];
-uniform bool uInside;  // keep it within the face
 uniform vec2 uEdge;    // solid margin, soft edge, in pixels
 uniform float uUnit;
-uniform vec4 uChannel;
+uniform float uAlpha;
+uniform float uSeed;
 out vec4 color;
+
+vec3 camera(vec2 p) {
+  vec2 uv = (p - uView.xy) / uView.zw;
+  return texture(uCamera, vec2(1.0 - uv.x, uv.y)).rgb;
+}
+vec3 skin(vec2 p) { return texture(uSkin, (p - uRoi.xy) / uRoi.zw).rgb; }
+
+float grain(vec2 p) {
+  return fract(sin(dot(floor(p), vec2(12.9898, 78.233)) + uSeed) * 43758.5453) - 0.5;
+}
 
 // Signed distance to a polygon (Inigo Quilez).
 float polygon(vec2 p, vec2 v[MAX_POINTS], int n) {
@@ -47,81 +61,28 @@ float polygon(vec2 p, vec2 v[MAX_POINTS], int n) {
 }
 
 void main() {
-  float mask = 1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, polygon(vPos, uShape, uShapeCount));
-  // Never paint skin over the hair or the background next to the temples.
-  if (uInside) mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, polygon(vPos, uOval, MAX_POINTS));
-  color = uChannel * mask;
-}`;
-
-const VERTEX = `#version 300 es
-in vec2 aCorner;
-uniform vec4 uRect;    // quad in source stage pixels: x, y, w, h
-uniform mat3 uMove;    // source to destination stage pixels
-uniform vec2 uStage;
-out vec2 vSrc;
-out vec2 vDst;
-void main() {
-  vSrc = uRect.xy + aCorner * uRect.zw;
-  vDst = (uMove * vec3(vSrc, 1.0)).xy;
-  gl_Position = vec4(vDst.x / uStage.x * 2.0 - 1.0, 1.0 - vDst.y / uStage.y * 2.0, 0.0, 1.0);
-}`;
-
-const FRAGMENT = `#version 300 es
-precision highp float;
-in vec2 vSrc;
-in vec2 vDst;
-uniform int uMode;     // 0 camera, 1 wipe to skin, 2 cut-out
-uniform sampler2D uCamera;
-uniform sampler2D uSkin;
-uniform sampler2D uMasks;
-uniform vec4 uView;    // camera picture on the stage: x, y, w, h
-uniform vec4 uRoi;     // area covered by the skin texture: x, y, w, h
-uniform vec4 uArea;    // area covered by the masks: x, y, w, h
-uniform vec4 uChannel;
-uniform float uAlpha;
-uniform float uSeed;
-out vec4 color;
-
-vec3 camera(vec2 p) {
-  vec2 uv = (p - uView.xy) / uView.zw;
-  return texture(uCamera, vec2(1.0 - uv.x, uv.y)).rgb;
-}
-vec3 skin(vec2 p) { return texture(uSkin, (p - uRoi.xy) / uRoi.zw).rgb; }
-vec4 masks(vec2 p) { return texture(uMasks, (p - uArea.xy) / uArea.zw); }
-
-float grain(vec2 p) {
-  return fract(sin(dot(floor(p), vec2(12.9898, 78.233)) + uSeed) * 43758.5453) - 0.5;
-}
-
-void main() {
   if (uMode == 0) {
     color = vec4(camera(vSrc), 1.0);
     return;
   }
-  float mask = dot(masks(vSrc), uChannel) * uAlpha;
+  float d = polygon(vSrc, uShape, uShapeCount);
+  float mask = (1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, d)) * uAlpha;
+  if (mask <= 0.002) discard;
   vec3 c;
   if (uMode == 1) {
+    // Never paint skin over the hair or the background next to the temples.
+    mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, polygon(vDst, uOval, MAX_POINTS));
     c = skin(vSrc) + grain(vDst) * 0.022;
   } else {
     // Over the face, swap the skin tone around the piece for the one underneath,
     // so it blends in instead of looking like a sticker.
-    c = camera(vSrc) + (skin(vDst) - skin(vSrc)) * masks(vDst).g;
+    float onFace = 1.0 - smoothstep(-0.12 * uUnit, 0.02 * uUnit, polygon(vDst, uOval, MAX_POINTS));
+    c = camera(vSrc) + (skin(vDst) - skin(vSrc)) * onFace;
   }
   color = vec4(clamp(c, 0.0, 1.0) * mask, mask);
 }`;
 
-const MASK_SIZE = 128;
-/** What each channel of the mask texture holds. Neighbouring cut-outs never share one. */
-const WIPE = [1, 0, 0, 0];
-const ON_FACE = [0, 1, 0, 0];
-const CUT: Record<PieceId, number[]> = {
-  browR: [0, 0, 1, 0],
-  browL: [0, 0, 1, 0],
-  nose: [0, 0, 1, 0],
-  eyeR: [0, 0, 0, 1],
-  eyeL: [0, 0, 0, 1],
-  mouth: [0, 0, 0, 1],
-};
+const SKIN_SIZE = 128;
 
 export interface DrawnPiece {
   id: PieceId;
@@ -131,196 +92,183 @@ export interface DrawnPiece {
   alpha: number;
 }
 
-type Rect = [x: number, y: number, w: number, h: number];
-const EMPTY: Rect = [0, 0, 1, 1];
+export interface Face {
+  points: Point3[];
+  frame: FaceFrame;
+  homes: Record<PieceId, Vec>;
+}
 
 export class Renderer {
   private readonly gl: WebGL2RenderingContext;
-  private readonly maskProgram: Program;
-  private readonly program: Program;
-  /** Camera frames: the one on screen and the one still being analysed. */
-  private shown: WebGLTexture;
-  private loaded: WebGLTexture;
+  private readonly uniforms = new Map<string, WebGLUniformLocation | null>();
+  private readonly program: WebGLProgram;
+  private readonly cameraTexture: WebGLTexture;
   private readonly skinTexture: WebGLTexture;
-  private readonly maskTexture: WebGLTexture;
-  private readonly maskTarget: WebGLFramebuffer;
-  private roi: Rect = EMPTY;
-  private area: Rect = EMPTY;
-  private wiped: Rect = EMPTY;
+  private readonly skinCanvas = document.createElement('canvas');
+  private readonly skinCtx: CanvasRenderingContext2D;
+  private readonly inpainter = new Inpainter(SKIN_SIZE);
+  private readonly skinPixels = new Uint8Array(SKIN_SIZE * SKIN_SIZE * 4);
+  private roi = { x: 0, y: 0, w: 1, h: 1 };
 
   constructor(readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
     if (!gl) throw new Error('WebGL2 is not available');
     this.gl = gl;
+    this.skinCanvas.width = this.skinCanvas.height = SKIN_SIZE;
+    this.skinCtx = this.skinCanvas.getContext('2d', { willReadFrequently: true })!;
 
-    this.maskProgram = new Program(gl, MASK_VERTEX, MASK_FRAGMENT);
-    this.program = new Program(gl, VERTEX, FRAGMENT);
+    this.program = link(gl, VERTEX, FRAGMENT);
+    gl.useProgram(this.program);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(CORNER);
-    gl.vertexAttribPointer(CORNER, 2, gl.FLOAT, false, 0, 0);
+    const corner = gl.getAttribLocation(this.program, 'aCorner');
+    gl.enableVertexAttribArray(corner);
+    gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
     gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    this.shown = texture(gl);
-    this.loaded = texture(gl);
-    this.skinTexture = texture(gl);
-    this.maskTexture = texture(gl);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, MASK_SIZE, MASK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    this.maskTarget = gl.createFramebuffer()!;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskTarget);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.maskTexture, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-    this.program.use();
-    gl.uniform1i(this.program.at('uCamera'), 0);
-    gl.uniform1i(this.program.at('uSkin'), 1);
-    gl.uniform1i(this.program.at('uMasks'), 2);
+    this.cameraTexture = texture(gl, 0);
+    this.skinTexture = texture(gl, 1);
+    gl.uniform1i(this.at('uCamera'), 0);
+    gl.uniform1i(this.at('uSkin'), 1);
   }
 
-  /** Keep a new camera frame aside until `show` puts it on screen. */
-  load(video: HTMLVideoElement) {
+  /** Load a new camera frame and rebuild the bare skin under the features. */
+  setFrame(frame: HTMLCanvasElement, view: View, face: Face | null) {
     const { gl } = this;
-    this.bind(0, this.loaded);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.cameraTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, frame);
+    if (face) this.updateSkin(frame, view, face);
   }
 
-  /** Switch to the loaded camera frame, with what was found in it. */
-  show(face: Face | null, skin: Skin | null) {
-    [this.shown, this.loaded] = [this.loaded, this.shown];
-    if (!face || !skin) return;
-    const { gl } = this;
+  private updateSkin(frame: HTMLCanvasElement, view: View, face: Face) {
+    const oval = FACE_OVAL.map((i) => face.points[i]);
+    const xs = oval.map((p) => p.x);
+    const ys = oval.map((p) => p.y);
+    const margin = face.frame.unit * 0.1;
+    const x = Math.min(...xs) - margin;
+    const y = Math.min(...ys) - margin;
+    const w = Math.max(...xs) + margin - x;
+    const h = Math.max(...ys) + margin - y;
+    this.roi = { x, y, w, h };
+
+    const ctx = this.skinCtx;
     const S = SKIN_SIZE;
-    this.roi = [skin.roi.x, skin.roi.y, skin.roi.w, skin.roi.h];
-    this.bind(1, this.skinTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, skin.pixels);
-    this.drawMasks(face);
-  }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, S, S);
+    // Stage pixels to skin texels, then the mirrored camera picture on the stage.
+    ctx.setTransform(S / w, 0, 0, S / h, (-x * S) / w, (-y * S) / h);
+    ctx.save();
+    ctx.translate(view.x + view.w, view.y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(frame, 0, 0, view.w, view.h);
+    ctx.restore();
 
-  private drawMasks(face: Face) {
-    const { gl, maskProgram: program } = this;
-    const { unit } = face.frame;
-    // A little air all around, because the borders are what lies beyond them too.
-    this.area = around(face.points, unit * 0.15);
-
-    // Unbind the texture that is about to be written.
-    this.bind(2, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskTarget);
-    gl.viewport(0, 0, MASK_SIZE, MASK_SIZE);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    // Overlapping masks add up without going over 1, each channel on its own.
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
-
-    program.use();
-    gl.uniform4fv(program.at('uArea'), this.area);
-    gl.uniform2fv(program.at('uOval'), flatten(face.points, FACE_OVAL));
-    gl.uniform1f(program.at('uUnit'), unit);
-
-    this.mask(face, FACE_OVAL, { expand: -0.12, feather: 0.14 }, ON_FACE);
-    for (const id of PIECES) this.mask(face, SHAPES[id].outline, SHAPES[id].cut, CUT[id]);
-    gl.uniform1i(program.at('uInside'), 1);
-    const wiped = PIECES.map((id) => {
+    // Keep only skin: inside the face, away from hair, background and features.
+    ctx.globalCompositeOperation = 'destination-in';
+    trace(ctx, oval);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.lineJoin = 'round';
+    trace(ctx, oval);
+    ctx.lineWidth = face.frame.unit * 0.12;
+    ctx.stroke();
+    for (const id of PIECES) {
       const { outline, erase } = SHAPES[id];
-      return this.mask(face, erase.outline ?? outline, erase, WIPE);
-    });
-    gl.uniform1i(program.at('uInside'), 0);
-    this.wiped = around(
-      wiped.flatMap(([x, y, w, h]) => [
-        { x, y },
-        { x: x + w, y: y + h },
-      ]),
-    );
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  }
+      trace(
+        ctx,
+        (erase.outline ?? outline).map((i) => face.points[i]),
+      );
+      ctx.lineWidth = (erase.expand + erase.feather) * 2 * face.frame.unit;
+      ctx.fill();
+      ctx.stroke();
+    }
 
-  private mask(face: Face, outline: number[], edge: Edge, channel: number[]): Rect {
-    const { gl, maskProgram: program } = this;
-    const { unit } = face.frame;
-    const rect = patchOf(face, outline, edge);
-    gl.uniform4fv(program.at('uRect'), rect);
-    gl.uniform2fv(program.at('uShape'), flatten(face.points, outline));
-    gl.uniform1i(program.at('uShapeCount'), outline.length);
-    gl.uniform2f(program.at('uEdge'), edge.expand * unit, edge.feather * unit);
-    gl.uniform4fv(program.at('uChannel'), channel);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    return rect;
+    this.inpainter.run(ctx.getImageData(0, 0, S, S).data, this.skinPixels);
+    const { gl } = this;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.skinTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.skinPixels);
   }
 
   /** `wipe` goes from 0 (untouched face) to 1 (blank face). */
   draw(view: View, face: Face | null, wipe: number, pieces: DrawnPiece[]) {
-    const { gl, canvas, program } = this;
-    const width = Math.round(view.stageW * pixelRatio());
-    const height = Math.round(view.stageH * pixelRatio());
+    const { gl, canvas } = this;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(view.stageW * dpr);
+    const height = Math.round(view.stageH * dpr);
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
     }
     gl.viewport(0, 0, width, height);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    this.bind(0, this.shown);
-    this.bind(1, this.skinTexture);
-    this.bind(2, this.maskTexture);
-    program.use();
-    gl.uniform2f(program.at('uStage'), view.stageW, view.stageH);
-    gl.uniform4f(program.at('uView'), view.x, view.y, view.w, view.h);
+    gl.uniform2f(this.at('uStage'), view.stageW, view.stageH);
+    gl.uniform4f(this.at('uView'), view.x, view.y, view.w, view.h);
 
-    this.quad(0, [0, 0, view.stageW, view.stageH], WIPE, 1);
+    gl.uniform1i(this.at('uMode'), 0);
+    gl.uniform4f(this.at('uRect'), 0, 0, view.stageW, view.stageH);
+    gl.uniformMatrix3fv(this.at('uMove'), false, IDENTITY);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     if (!face || wipe <= 0) return;
 
-    gl.uniform4fv(program.at('uRoi'), this.roi);
-    gl.uniform4fv(program.at('uArea'), this.area);
-    gl.uniform1f(program.at('uSeed'), Math.random() * 100);
-    this.quad(1, this.wiped, WIPE, wipe);
+    const { roi } = this;
+    gl.uniform4f(this.at('uRoi'), roi.x, roi.y, roi.w, roi.h);
+    gl.uniform2fv(this.at('uOval'), flatten(face.points, FACE_OVAL));
+    gl.uniform1f(this.at('uUnit'), face.frame.unit);
+    gl.uniform1f(this.at('uSeed'), Math.random() * 100);
+
+    gl.uniform1i(this.at('uMode'), 1);
+    gl.uniform1f(this.at('uAlpha'), wipe);
+    for (const id of PIECES) {
+      const { outline, erase } = SHAPES[id];
+      this.patch(face, erase.outline ?? outline, erase);
+    }
+
+    gl.uniform1i(this.at('uMode'), 2);
     for (const piece of pieces) {
       if (piece.alpha <= 0) continue;
-      const { outline, cut } = SHAPES[piece.id];
-      const move = pieceMatrix(face, piece);
-      this.quad(2, patchOf(face, outline, cut), CUT[piece.id], piece.alpha, move);
+      gl.uniform1f(this.at('uAlpha'), piece.alpha);
+      gl.uniformMatrix3fv(this.at('uMove'), false, pieceMatrix(face, piece));
+      this.patch(face, SHAPES[piece.id].outline, SHAPES[piece.id].cut);
     }
   }
 
-  private quad(mode: number, rect: Rect, channel: number[], alpha: number, move = IDENTITY) {
-    const { gl, program } = this;
-    gl.uniform1i(program.at('uMode'), mode);
-    gl.uniform4fv(program.at('uRect'), rect);
-    gl.uniform4fv(program.at('uChannel'), channel);
-    gl.uniform1f(program.at('uAlpha'), alpha);
-    gl.uniformMatrix3fv(program.at('uMove'), false, move);
+  private patch(face: Face, outline: number[], edge: { expand: number; feather: number }) {
+    const { gl } = this;
+    const expand = edge.expand * face.frame.unit;
+    const feather = edge.feather * face.frame.unit;
+    const margin = expand + feather;
+    const xs = outline.map((i) => face.points[i].x);
+    const ys = outline.map((i) => face.points[i].y);
+    const x = Math.min(...xs) - margin;
+    const y = Math.min(...ys) - margin;
+    gl.uniform4f(
+      this.at('uRect'),
+      x,
+      y,
+      Math.max(...xs) + margin - x,
+      Math.max(...ys) + margin - y,
+    );
+    gl.uniform2fv(this.at('uShape'), flatten(face.points, outline));
+    gl.uniform1i(this.at('uShapeCount'), outline.length);
+    gl.uniform2f(this.at('uEdge'), expand, feather);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private bind(unit: number, texture: WebGLTexture | null) {
-    this.gl.activeTexture(this.gl.TEXTURE0 + unit);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, texture);
+  private at(name: string) {
+    if (!this.uniforms.has(name)) {
+      this.uniforms.set(name, this.gl.getUniformLocation(this.program, name));
+    }
+    return this.uniforms.get(name)!;
   }
-}
-
-interface Edge {
-  expand: number;
-  feather: number;
-}
-
-/** The area taken by an outline and its margins. */
-function patchOf(face: Face, outline: number[], { expand, feather }: Edge): Rect {
-  const margin = Math.max(0, expand + feather) * face.frame.unit;
-  return around(
-    outline.map((i) => face.points[i]),
-    margin,
-  );
-}
-
-function around(points: Vec[], margin = 0): Rect {
-  const xs = points.map((p) => p.x);
-  const ys = points.map((p) => p.y);
-  const x = Math.min(...xs) - margin;
-  const y = Math.min(...ys) - margin;
-  return [x, y, Math.max(...xs) + margin - x, Math.max(...ys) + margin - y];
 }
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 
 /** Rotate around the piece's home, then move it by its offset. */
-function pieceMatrix(face: Face, piece: DrawnPiece): Float32Array<ArrayBuffer> {
+function pieceMatrix(face: Face, piece: DrawnPiece): Float32Array {
   const home = face.homes[piece.id];
   const move = toPixels(face.frame, piece.offset);
   const cos = Math.cos(piece.angle);
@@ -347,35 +295,15 @@ function flatten(points: Vec[], indices: readonly number[]): Float32Array {
   return out;
 }
 
-/** Every program reads the quad's corners from the same place. */
-const CORNER = 0;
-
-class Program {
-  private readonly uniforms = new Map<string, WebGLUniformLocation | null>();
-  private readonly program: WebGLProgram;
-
-  constructor(
-    private readonly gl: WebGL2RenderingContext,
-    vertex: string,
-    fragment: string,
-  ) {
-    this.program = link(gl, vertex, fragment);
-  }
-
-  use() {
-    this.gl.useProgram(this.program);
-  }
-
-  at(name: string) {
-    if (!this.uniforms.has(name)) {
-      this.uniforms.set(name, this.gl.getUniformLocation(this.program, name));
-    }
-    return this.uniforms.get(name)!;
-  }
+export function trace(ctx: CanvasRenderingContext2D, points: Vec[]) {
+  ctx.beginPath();
+  points.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  ctx.closePath();
 }
 
-function texture(gl: WebGL2RenderingContext): WebGLTexture {
+function texture(gl: WebGL2RenderingContext, unit: number): WebGLTexture {
   const t = gl.createTexture()!;
+  gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, t);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -398,7 +326,6 @@ function link(gl: WebGL2RenderingContext, vertex: string, fragment: string): Web
     }
     gl.attachShader(program, shader);
   }
-  gl.bindAttribLocation(program, CORNER, 'aCorner');
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(program) ?? 'Program failed to link');
