@@ -2,7 +2,7 @@ import '@fontsource/dela-gothic-one/latin-400.css';
 import '@fontsource/zen-maru-gothic/latin-500.css';
 import '@fontsource/zen-maru-gothic/latin-700.css';
 import './style.css';
-import { BlinkDetector } from './face/blink';
+import { BlinkDetector, type Blink } from './face/blink';
 import { isHandheld } from './device';
 import type { Face } from './face/face';
 import type { Vec } from './face/frame';
@@ -260,12 +260,12 @@ function takePhoto() {
   ui.flash.animate([{ opacity: 0.9 }, { opacity: 0 }], { duration: 450, easing: 'ease-out' });
 }
 
-/** The player's blink, or its tap/space stand-in. */
-function act(at: number) {
+/** The player's blink, or its tap/space stand-in, and when it began (ms). */
+function act(began: number) {
   if (paused()) return;
   if (screen === 'framing' && ui.framing.classList.contains('ready')) startGame();
   else if (screen === 'play' && round && face && countdown <= 0 && ending === null) {
-    const event = round.drop(at);
+    const event = round.drop(began);
     if (event) handle(event);
   }
 }
@@ -293,12 +293,14 @@ function tick(refresh: number) {
   last = now;
   if (!renderer || !tracker.running || !watching()) return;
 
-  readFace(now);
+  const blink = readFace(now);
   analyseNext();
   if (!view) return;
 
   if (screen === 'framing') updateFraming(now);
   if (screen === 'play' && !paused()) updatePlay(dt, now);
+  // After moving the piece to where the new camera frame shows it.
+  if (blink) act(blink.onset - CAMERA_DELAY_MS);
   if (screen !== 'framing') wipe = Math.min(1, wipe + dt / WIPE_SECONDS);
 
   renderer.draw(view, face, wipe, visiblePieces());
@@ -325,16 +327,15 @@ function currentView(): View {
 }
 
 /** What is on screen is always the last analysed frame, so patches never slip against it. */
-function readFace(now: number) {
+function readFace(now: number): Blink | null {
   const analysis = tracker.take();
-  if (!analysis) return;
+  if (!analysis) return null;
   view = analysis.view;
   face = analysis.face;
   renderer!.show(analysis.at, face, analysis.skin);
-  if (!face) return;
+  if (!face) return null;
   faceSeenAt = now;
-  const blink = blinks.update(analysis.at, analysis.blinkLeft, analysis.blinkRight);
-  if (blink) act(blink.onset - CAMERA_DELAY_MS);
+  return blinks.update(analysis.at, analysis.blinkLeft, analysis.blinkRight);
 }
 
 function updateFraming(now: number) {

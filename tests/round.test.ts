@@ -73,20 +73,25 @@ describe('Round', () => {
     expect(early).toBeGreaterThan(0);
   });
 
-  it('places the piece where it was when the blink began', () => {
+  it('leaves the piece where the player sees it, however late the blink is noticed', () => {
     const round = new Round(FREE_PLAY, rng(1));
-    const trail: { now: number; y: number }[] = [];
     let now = 0;
     while (!round.falling || round.falling.time < round.falling.arrival + 0.2) {
       now += 1000 / 60;
       round.update(1 / 60, now, false, () => around());
-      if (round.falling) trail.push({ now, y: round.falling.offset.y });
     }
-    const onset = now - 120;
-    round.drop(onset);
-    const expected = trail.findLast((t) => t.now <= onset)!.y;
-    expect(round.placed[0].offset.y).toBeCloseTo(expected);
-    expect(expected).toBeLessThan(trail.at(-1)!.y);
+    const seen = round.falling.offset;
+    round.drop(now - 250);
+    expect(round.placed[0].offset).toEqual(seen);
+  });
+
+  it('ignores a blink that began before the piece reached the face', () => {
+    const round = new Round(FREE_PLAY, rng(1));
+    let now = 0;
+    while (!round.falling?.armed) round.update(1 / 60, (now += 1000 / 60), false, () => around());
+    expect(round.drop(now - 50)).toBeNull();
+    expect(round.falling).not.toBeNull();
+    expect(round.drop(now)?.type).toBe('placed');
   });
 
   it('waits for the eyes to open before sending the next piece', () => {

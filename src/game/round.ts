@@ -60,8 +60,6 @@ const APPROACH = 1.7;
 /** Time to enjoy the result after the eyes open again. */
 const SETTLE = 0.65;
 const FIRST_DELAY = 0.4;
-/** Has to outlast a blink, plus the time a slow phone takes to notice it. */
-const HISTORY_MS = 700;
 
 export class Round {
   readonly placed: PlacedPiece[] = [];
@@ -70,7 +68,8 @@ export class Round {
   done = false;
   private readonly queue: PieceId[];
   private wait = FIRST_DELAY;
-  private history: { at: number; offset: Vec; angle: number; armed: boolean }[] = [];
+  /** When the falling piece reached the face (ms). */
+  private armedAt = 0;
 
   constructor(
     readonly level: Level,
@@ -103,7 +102,6 @@ export class Round {
         return [{ type: 'done', likeness: this.likeness }];
       }
       this.falling = this.spawn(id, around(id));
-      this.history = [];
       return [{ type: 'spawned', id }];
     }
 
@@ -111,17 +109,11 @@ export class Round {
     const here = around(piece.id);
     piece.time += dt;
     this.move(piece, here);
-    this.history.push({
-      at: now,
-      offset: piece.offset,
-      angle: piece.angle,
-      armed: piece.armed,
-    });
-    while (this.history[0].at < now - HISTORY_MS) this.history.shift();
 
     const along = piece.offset.y * piece.direction;
     if (!piece.armed && along >= piece.arm) {
       piece.armed = true;
+      this.armedAt = now;
       return [{ type: 'armed', id: piece.id }];
     }
     if (along >= piece.end) {
@@ -133,16 +125,16 @@ export class Round {
   }
 
   /**
-   * Stick the falling piece where it was at `at` (ms), the moment the lids began
-   * to close. Ignored while the piece is still away from the face.
+   * Stick the falling piece right where it is. Going back to where it was when the
+   * blink began would be fairer, but players see it jump. Blinks that `began` (ms)
+   * while the piece was still away from the face do not count.
    */
-  drop(at: number): RoundEvent | null {
+  drop(began: number): RoundEvent | null {
     const piece = this.falling;
-    if (!piece?.armed) return null;
-    const then = this.history.findLast((h) => h.at <= at) ?? this.history[0];
-    if (!then?.armed) return null;
-    const precision = precisionOf(then.offset, then.angle);
-    this.placed.push({ id: piece.id, offset: then.offset, angle: then.angle });
+    if (!piece?.armed || began < this.armedAt) return null;
+    const { offset, angle } = piece;
+    const precision = precisionOf(offset, angle);
+    this.placed.push({ id: piece.id, offset, angle });
     this.results.set(piece.id, precision);
     this.next();
     return { type: 'placed', id: piece.id, precision, grade: gradeOf(precision) };
