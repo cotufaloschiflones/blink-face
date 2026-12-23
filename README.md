@@ -3,6 +3,8 @@
 A camera game: your face goes blank, its features fall one by one, and you blink to stick each one
 where it belongs. Pieces are live cut-outs of your own face and stay glued to it as you move.
 
+**[Play it here](https://cotufaloschiflones.github.io/blink-face/)**, on a computer or a phone.
+
 ## Run it
 
 ```bash
@@ -15,6 +17,9 @@ local network with a self-signed certificate: open the `https://` address it pri
 browser's warning.
 
 `npm run build` writes a static site to `dist/`, ready for any HTTPS host.
+
+Every push to `main` runs the tests and publishes the game to GitHub Pages
+(`.github/workflows/deploy.yml`).
 
 ## How to play
 
