@@ -43,9 +43,9 @@ Tuning lives in constants: `BLINK` in `src/face/blink.ts` for detection sensitiv
 `src/face/pieces.ts` for the size of each cut-out, and `src/game/levels.ts` for difficulty.
 
 To stay smooth on phones, each camera frame is analysed once, in a worker (`src/face/worker.ts`), while
-the pieces keep falling at the screen's own pace. The picture on screen is always the last analysed
-frame, so patches never slip against the face. Browsers without WebGL in workers do the same work in
-the main thread.
+the pieces keep falling at the screen's own pace. Phones that need more than a camera frame for each
+analysis get a second worker. The picture on screen is always the last analysed frame, so patches never
+slip against the face. Browsers without WebGL in workers do the same work in the main thread.
 
 ## Privacy
 

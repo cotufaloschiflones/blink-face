@@ -2,7 +2,7 @@ import type { Face } from '../face/face';
 import { FACE_OVAL, PIECES, SHAPES, type PieceId } from '../face/pieces';
 import { toPixels, type Vec } from '../face/frame';
 import { pixelRatio, type View } from '../face/view';
-import { SKIN_SIZE, type Skin } from './skin';
+import { SKIN_SIZE, skinArea, type Rect, type Skin } from './skin';
 
 /**
  * Measuring the distance to the outlines is by far the dearest part, so it is
@@ -18,7 +18,34 @@ void main() {
   gl_Position = vec4((vPos - uArea.xy) / uArea.zw * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+/** One on screen, two being analysed and one just analysed. */
+const FRAMES = 4;
+
 const OUTLINE_POINTS = 36;
+
+/**
+ * Signed distance to a polygon (Inigo Quilez). Each outline needs a function of
+ * its own: when both are passed as arguments to a shared one, Adreno 618 phones
+ * return the wrong distance.
+ */
+const distanceTo = (name: string, points: string) => `
+float ${name}(vec2 p) {
+  float d = 1e9;
+  float s = 1.0;
+  vec2 previous = ${points}[POINTS - 1];
+  for (int i = 0; i < POINTS; i++) {
+    vec2 point = ${points}[i];
+    vec2 e = previous - point;
+    vec2 w = p - point;
+    vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-4), 0.0, 1.0);
+    d = min(d, dot(b, b));
+    bvec3 c = bvec3(p.y >= point.y, p.y < previous.y, e.x * w.y > e.y * w.x);
+    if (all(c) || all(not(c))) s = -s;
+    previous = point;
+  }
+  return s * sqrt(d);
+}`;
+
 const MASK_FRAGMENT = `#version 300 es
 precision highp float;
 const int POINTS = ${OUTLINE_POINTS};
@@ -31,26 +58,13 @@ uniform float uUnit;
 uniform vec4 uChannel;
 out vec4 color;
 
-// Signed distance to a polygon (Inigo Quilez). The number of points has to be a
-// constant: Adreno 618 phones skip the whole loop when it comes in a uniform.
-float polygon(vec2 p, vec2 v[POINTS]) {
-  float d = dot(p - v[0], p - v[0]);
-  float s = 1.0;
-  for (int i = 0, j = POINTS - 1; i < POINTS; j = i, i++) {
-    vec2 e = v[j] - v[i];
-    vec2 w = p - v[i];
-    vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-4), 0.0, 1.0);
-    d = min(d, dot(b, b));
-    bvec3 c = bvec3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
-    if (all(c) || all(not(c))) s = -s;
-  }
-  return s * sqrt(d);
-}
+${distanceTo('shapeDistance', 'uShape')}
+${distanceTo('ovalDistance', 'uOval')}
 
 void main() {
-  float mask = 1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, polygon(vPos, uShape));
+  float mask = 1.0 - smoothstep(uEdge.x, uEdge.x + uEdge.y, shapeDistance(vPos));
   // Never paint skin over the hair or the background next to the temples.
-  if (uInside) mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, polygon(vPos, uOval));
+  if (uInside) mask *= 1.0 - smoothstep(-0.03 * uUnit, 0.04 * uUnit, ovalDistance(vPos));
   color = uChannel * mask;
 }`;
 
@@ -132,16 +146,15 @@ export interface DrawnPiece {
   alpha: number;
 }
 
-type Rect = [x: number, y: number, w: number, h: number];
 const EMPTY: Rect = [0, 0, 1, 1];
 
 export class Renderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly maskProgram: Program;
   private readonly program: Program;
-  /** Camera frames: the one on screen and the one still being analysed. */
-  private shown: WebGLTexture;
-  private loaded: WebGLTexture;
+  /** Camera frames and when they were taken: one on screen, the rest waiting for their analysis. */
+  private readonly frames: { texture: WebGLTexture; at: number }[];
+  private shownAt = 0;
   private readonly skinTexture: WebGLTexture;
   private readonly maskTexture: WebGLTexture;
   private readonly maskTarget: WebGLFramebuffer;
@@ -162,8 +175,7 @@ export class Renderer {
     gl.vertexAttribPointer(CORNER, 2, gl.FLOAT, false, 0, 0);
     gl.enable(gl.BLEND);
 
-    this.shown = texture(gl);
-    this.loaded = texture(gl);
+    this.frames = Array.from({ length: FRAMES }, () => ({ texture: texture(gl), at: -Infinity }));
     this.skinTexture = texture(gl);
     this.maskTexture = texture(gl);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, MASK_SIZE, MASK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -178,22 +190,30 @@ export class Renderer {
     gl.uniform1i(this.program.at('uMasks'), 2);
   }
 
-  /** Keep a new camera frame aside until `show` puts it on screen. */
-  load(video: HTMLVideoElement) {
+  /** Keep the camera frame taken at `at` aside until `show` puts it on screen. */
+  load(video: HTMLVideoElement, at: number) {
     const { gl } = this;
-    this.bind(0, this.loaded);
+    // The oldest one is either off screen already or overtaken.
+    const oldest = this.frames
+      .filter((f) => f.at !== this.shownAt)
+      .reduce((a, b) => (b.at < a.at ? b : a));
+    oldest.at = at;
+    this.bind(0, oldest.texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
   }
 
-  /** Switch to the loaded camera frame, with what was found in it. */
-  show(face: Face | null, skin: Skin | null) {
-    [this.shown, this.loaded] = [this.loaded, this.shown];
-    if (!face || !skin) return;
-    const { gl } = this;
-    const S = SKIN_SIZE;
-    this.roi = [skin.roi.x, skin.roi.y, skin.roi.w, skin.roi.h];
-    this.bind(1, this.skinTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, skin.pixels);
+  /** Switch to the frame taken at `at` and the face found in it. Without `skin`, keep the last. */
+  show(at: number, face: Face | null, skin: Skin | null) {
+    this.shownAt = at;
+    if (!face) return;
+    if (skin) {
+      const { gl } = this;
+      const S = SKIN_SIZE;
+      this.bind(1, this.skinTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, skin);
+    }
+    // An older skin stretches to follow the face.
+    this.roi = skinArea(face);
     this.drawMasks(face);
   }
 
@@ -257,7 +277,7 @@ export class Renderer {
     }
     gl.viewport(0, 0, width, height);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    this.bind(0, this.shown);
+    this.bind(0, (this.frames.find((f) => f.at === this.shownAt) ?? this.frames[0]).texture);
     this.bind(1, this.skinTexture);
     this.bind(2, this.maskTexture);
     program.use();

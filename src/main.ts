@@ -271,6 +271,7 @@ function act(at: number) {
 }
 
 const paused = () => ui.pauseDialog.open;
+const watching = () => screen === 'framing' || screen === 'play' || screen === 'result';
 
 function pause() {
   if (screen !== 'play' || paused()) return;
@@ -290,16 +291,10 @@ function tick(refresh: number) {
   // After a hiccup, slow the game down instead of letting pieces jump.
   const dt = Math.min((now - last) / 1000, MAX_STEP_SECONDS);
   last = now;
-  if (!renderer || !tracker.running || !(screen === 'framing' || screen === 'play' || screen === 'result')) {
-    return;
-  }
+  if (!renderer || !tracker.running || !watching()) return;
 
-  // What is on screen is always the last analysed frame; the next one waits its turn.
   readFace(now);
-  if (tracker.ready) {
-    renderer.load(tracker.video);
-    tracker.submit(currentView());
-  }
+  analyseNext();
   if (!view) return;
 
   if (screen === 'framing') updateFraming(now);
@@ -315,19 +310,27 @@ function tick(refresh: number) {
   overlay.draw(view, dt, face, guide, screen === 'framing');
 }
 
+/** Send the newest camera frame to be analysed, if its turn has come. */
+function analyseNext() {
+  if (!renderer || !watching() || !tracker.ready) return;
+  const at = tracker.now;
+  renderer.load(tracker.video, at);
+  tracker.submit(currentView(), at);
+}
+
 function currentView(): View {
   const { clientWidth, clientHeight } = ui.stage;
   const { videoWidth, videoHeight } = tracker.video;
   return coverView(clientWidth, clientHeight, videoWidth, videoHeight);
 }
 
-/** Show the camera frame that was submitted, together with the face found in it. */
+/** What is on screen is always the last analysed frame, so patches never slip against it. */
 function readFace(now: number) {
   const analysis = tracker.take();
   if (!analysis) return;
   view = analysis.view;
   face = analysis.face;
-  renderer!.show(face, analysis.skin);
+  renderer!.show(analysis.at, face, analysis.skin);
   if (!face) return;
   faceSeenAt = now;
   const blink = blinks.update(analysis.at, analysis.blinkLeft, analysis.blinkRight);
@@ -503,6 +506,7 @@ drawMute();
 $('pause').setAttribute('aria-label', t('pause'));
 $('save').textContent = t(canShare ? 'sharePhoto' : 'savePhoto');
 
+tracker.onready = analyseNext;
 $('play').addEventListener('click', () => openCamera('challenge'));
 $('free').addEventListener('click', () => openCamera('free'));
 $('retry').addEventListener('click', () => openCamera(mode));

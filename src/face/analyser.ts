@@ -17,12 +17,13 @@ export interface Analysis {
   view: View;
   /** Null when no face is visible. */
   face: Face | null;
+  /** Null when it was not asked for. */
   skin: Skin | null;
   blinkLeft: number;
   blinkRight: number;
 }
 
-/** Everything that is worked out once per camera frame: the face and its bare skin. */
+/** Finds the face in a camera frame and, when asked to, its bare skin. */
 export class Analyser {
   private lastTimestamp = 0;
 
@@ -35,19 +36,24 @@ export class Analyser {
     files: WasmFiles,
     createCanvas: () => HTMLCanvasElement | OffscreenCanvas,
   ): Promise<Analyser> {
-    const load = (delegate: 'GPU' | 'CPU') =>
-      FaceLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: MODEL_URL, delegate },
-        canvas: createCanvas(),
-        runningMode: 'VIDEO',
-        numFaces: 1,
-        outputFaceBlendshapes: true,
-      });
-    const landmarker = await load('GPU').catch(() => load('CPU'));
+    const landmarker = await FaceLandmarker.createFromOptions(files, {
+      // Phones take longer with the GPU (78 ms against 50 on an Adreno 618), which
+      // is also busy drawing. Computers do not notice the difference.
+      baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' },
+      canvas: createCanvas(),
+      runningMode: 'VIDEO',
+      numFaces: 1,
+      outputFaceBlendshapes: true,
+    });
     return new Analyser(landmarker, new SkinBuilder(createCanvas()));
   }
 
-  analyse(picture: HTMLCanvasElement | OffscreenCanvas | ImageBitmap, view: View, at: number): Analysis {
+  analyse(
+    picture: HTMLCanvasElement | OffscreenCanvas | ImageBitmap,
+    view: View,
+    at: number,
+    wantSkin: boolean,
+  ): Analysis {
     // MediaPipe rejects timestamps that do not increase.
     this.lastTimestamp = Math.max(at, this.lastTimestamp + 1);
     const result = this.landmarker.detectForVideo(picture, this.lastTimestamp);
@@ -59,7 +65,7 @@ export class Analyser {
       at,
       view,
       face,
-      skin: face && this.skin.build(picture, view, face),
+      skin: face && wantSkin ? this.skin.build(picture, view, face) : null,
       blinkLeft: score('eyeBlinkLeft'),
       blinkRight: score('eyeBlinkRight'),
     };

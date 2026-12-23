@@ -6,11 +6,20 @@ import { Inpainter } from './inpaint';
 
 export const SKIN_SIZE = 128;
 
-/** The player's face without features: a small picture stretched over `roi`. */
-export interface Skin {
-  pixels: Uint8Array<ArrayBuffer>;
-  /** Area it covers, in stage pixels. */
-  roi: { x: number; y: number; w: number; h: number };
+/** The player's face without features: a small picture stretched over `skinArea`. */
+export type Skin = Uint8Array<ArrayBuffer>;
+
+export type Rect = [x: number, y: number, w: number, h: number];
+
+/** The face and a little margin, in stage pixels. */
+export function skinArea(face: Face): Rect {
+  const oval = FACE_OVAL.map((i) => face.points[i]);
+  const xs = oval.map((p) => p.x);
+  const ys = oval.map((p) => p.y);
+  const margin = face.frame.unit * 0.1;
+  const x = Math.min(...xs) - margin;
+  const y = Math.min(...ys) - margin;
+  return [x, y, Math.max(...xs) + margin - x, Math.max(...ys) + margin - y];
 }
 
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -26,14 +35,7 @@ export class SkinBuilder {
 
   build(picture: CanvasImageSource, view: View, face: Face): Skin {
     const oval = FACE_OVAL.map((i) => face.points[i]);
-    const xs = oval.map((p) => p.x);
-    const ys = oval.map((p) => p.y);
-    const margin = face.frame.unit * 0.1;
-    const x = Math.min(...xs) - margin;
-    const y = Math.min(...ys) - margin;
-    const w = Math.max(...xs) + margin - x;
-    const h = Math.max(...ys) + margin - y;
-
+    const [x, y, w, h] = skinArea(face);
     const { ctx } = this;
     const S = SKIN_SIZE;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -69,7 +71,7 @@ export class SkinBuilder {
 
     const pixels = new Uint8Array(S * S * 4);
     this.inpainter.run(ctx.getImageData(0, 0, S, S).data, pixels);
-    return { pixels, roi: { x, y, w, h } };
+    return pixels;
   }
 }
 
